@@ -105,6 +105,7 @@ class Handle:
     def __init__(self, conn: "HLLConnection", request: "Request") -> None:
         self.conn = conn
         self.request = request
+        self.retry_on_disconnect = False
         self._response: Response | None = None
 
     def receive(self) -> "Response":
@@ -238,9 +239,18 @@ class HLLConnection:
 
         req_header, req_body = request.to_bytes()
         message = req_header + self._xor(req_body)
-        self.sock.send(message)
+        self.sock.sendall(message)
 
         return Handle(self, request)
+
+    def _read_exactly(self, size: int) -> bytes:
+        data = bytearray()
+        while len(data) < size:
+            chunk = self.sock.recv(size - len(data))
+            if not chunk:
+                raise HLLBrokenConnectionError("Connection closed during RCON response")
+            data.extend(chunk)
+        return bytes(data)
 
     def receive(self, request_id: int) -> Response:
         # Not sure if this lock is still necessary, but better safe than sorry
@@ -248,13 +258,8 @@ class HLLConnection:
         try:
             while request_id not in self._response_cache:
                 header_len = struct.calcsize(HEADER_FORMAT)
-                header_bytes = self.sock.recv(header_len)
-                try:
-                    magic, req_id, body_len = struct.unpack(HEADER_FORMAT, header_bytes)
-                except struct.error:
-                    raise HLLBrokenConnectionError(
-                        f"Failed to unpack response header: {header_bytes}"
-                    )
+                header_bytes = self._read_exactly(header_len)
+                magic, req_id, body_len = struct.unpack(HEADER_FORMAT, header_bytes)
 
                 if magic != MAGIC_HEADER_VALUE:
                     raise HLLBrokenConnectionError(
@@ -262,9 +267,7 @@ class HLLConnection:
                     )
 
                 with set_timeout(self.sock, 3):
-                    raw = bytearray()
-                    while len(raw) < body_len:
-                        raw += self.sock.recv(body_len - len(raw))
+                    raw = self._read_exactly(body_len)
 
                 msg = self._xor(raw)
                 response = Response.from_bytes(req_id, msg)
